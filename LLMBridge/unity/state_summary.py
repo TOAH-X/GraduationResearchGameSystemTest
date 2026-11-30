@@ -9,11 +9,15 @@ Unity から届いた状況の記録（段階3b の形。10フレームに1回�
 - events : 出来事（hit / kill / escape）
 移動量は「1フレームの移動量 × settings.MOVE_SCALE」なので、ここで割り戻して使う。
 
-文章に入れるもの:
-- 自分の位置（と、動ける範囲）、相方の位置（位置だけ。LLM は人間のプレイヤー役なので、協力の指示はしない）
-- 敵の弾：全部の数、自分の近く（半径 NEAR_RADIUS 以内）の数、近い順に数発（向き・距離・近づいているか）
-- 敵：全部の数、近い順に数体（向き・距離）
+文章に入れるもの（段階3c の summarize。2026-11-30 に見直し）:
+- 自分・相方・敵の弾・敵のどれも、画面の座標（絶対座標）と「1回の選択で進む量」(x, y) で書く
+  （速度＝届いた移動量を1フレーム分に戻して、1回の選択のフレーム数を掛けたもの。移動量が届いていなければ書かない）
+- 自分には動ける範囲も添える。相方は座標と速度だけ（LLM は人間のプレイヤー役なので、協力の指示はしない）
+- 敵の弾・敵：全部の数と、自分に近い順に数個（自分が見つからないときは届いた順）
 - 前回の選択からの出来事（自分の被弾・撃破）
+- Python の判断が入る加工（8方向の言葉、距離、近づいているか、半径○以内の数、横のずれ）は入れない
+
+段階3d の summarize_for_plan は別の書き方（計画が始まる時点の予測、手の単位）のまま。
 
 【どこから使われるか】
 command/llm_selector.py（段階3c）。段階4・5 でも使う予定。
@@ -26,13 +30,11 @@ import settings
 # 自機が動ける範囲（PlayerMoveController.cs の Mathf.Clamp と同じ値）
 PLAYER_X_RANGE = (-5.5, 5.5)
 PLAYER_Y_RANGE = (-4.0, 4.0)
-# 「自分の近く」とみなす距離
+# 「自分の近く」とみなす距離（段階3d の要約だけで使う）
 NEAR_RADIUS = 2.0
 # 近い順に何個まで書くか
 TOP_BULLETS = 5
 TOP_ENEMIES = 3
-# 「近づいている弾」の判定で見る先の長さ（フレーム）。この間にどこまで近づくかを計算する
-LOOKAHEAD_FRAMES = 21
 
 
 def _pos(arr):
@@ -78,49 +80,63 @@ def closest_approach(rel, move, frames):
     return math.hypot(cx, cy), int(round(t))
 
 
-def summarize(record, events=None):
-    # type: (Optional[Dict[str, Any]], Optional[List[Dict[str, Any]]]) -> str
-    """状況の記録1つ（と、前回の選択からの出来事）を、LLM に渡す日本語の文章にする。"""
+def _self_move(arr):
+    # type: (List[Any]) -> Optional[Tuple[float, float]]
+    """自分・相方の並び [x, y, 移動量x×係数, 移動量y×係数] から、1フレームの移動量を取り出す。無ければ None。"""
+    if arr and len(arr) >= 4:
+        return float(arr[2]) / settings.MOVE_SCALE, float(arr[3]) / settings.MOVE_SCALE
+    return None
+
+
+def _velocity_text(move, interval_frames):
+    # type: (Optional[Tuple[float, float]], int) -> str
+    """1フレームの移動量を「、1回で (+x, +y) 進む」の文にする（1回の選択のフレーム数を掛ける）。移動量が無ければ空文字。"""
+    if move is None:
+        return ""
+    return "、1回で ({:+.2f}, {:+.2f}) 進む".format(move[0] * interval_frames, move[1] * interval_frames)
+
+
+def _order(items, me):
+    # type: (List[Tuple[str, Tuple[float, float], Optional[Tuple[float, float]]]], Optional[Tuple[float, float]]) -> List[Any]
+    """敵・弾を自分に近い順に並べる。自分が見つからなければ、届いた順のまま返す。"""
+    if me is None:
+        return list(items)
+    return sorted(items, key=lambda it: math.hypot(it[1][0] - me[0], it[1][1] - me[1]))
+
+
+def summarize(record, events=None, interval_frames=21):
+    # type: (Optional[Dict[str, Any]], Optional[List[Dict[str, Any]]], int) -> str
+    """状況の記録1つ（と、前回の選択からの出来事）を、LLM に渡す日本語の文章にする（段階3c）。
+
+    座標は画面の座標そのまま。速度は「1回の選択（interval_frames フレーム）で進む量」。
+    """
     if not record:
         return "まだ状況の情報が届いていません。"
     lines = []
     me = _pos(record.get("self"))
     if me is None:
-        lines.append("自分の機体：見つからない（復活中など）")
-        me = (0.0, PLAYER_Y_RANGE[0])
+        lines.append("自分：見つからない（復活中など）")
     else:
-        lines.append("自分の位置：({:.2f}, {:.2f})（動ける範囲は 横 {}〜{}、縦 {}〜{}）".format(
-            me[0], me[1], PLAYER_X_RANGE[0], PLAYER_X_RANGE[1], PLAYER_Y_RANGE[0], PLAYER_Y_RANGE[1]))
+        lines.append("自分：({:.2f}, {:.2f}){}（動ける範囲は 横 {}〜{}、縦 {}〜{}）".format(
+            me[0], me[1], _velocity_text(_self_move(record.get("self")), interval_frames),
+            PLAYER_X_RANGE[0], PLAYER_X_RANGE[1], PLAYER_Y_RANGE[0], PLAYER_Y_RANGE[1]))
     partner = _pos(record.get("partner"))
     if partner is not None:
-        lines.append("相方の位置：({:.2f}, {:.2f})".format(partner[0], partner[1]))
+        lines.append("相方：({:.2f}, {:.2f}){}".format(
+            partner[0], partner[1], _velocity_text(_self_move(record.get("partner")), interval_frames)))
+    order_note = "自分に近い順" if me is not None else "自分が見つからないので届いた順"
 
     # 敵の弾
-    bullets = [_entity(b) for b in record.get("bullets") or []]
-    rows = []
-    for bid, pos, move in bullets:
-        rel = (pos[0] - me[0], pos[1] - me[1])
-        dist = math.hypot(rel[0], rel[1])
-        closest, when = closest_approach(rel, move, LOOKAHEAD_FRAMES)
-        rows.append((dist, bid, rel, closest, when))
-    rows.sort(key=lambda r: r[0])
-    near = sum(1 for r in rows if r[0] <= NEAR_RADIUS)
-    lines.append("敵の弾：全部で{}発、自分から半径{}以内に{}発".format(len(rows), NEAR_RADIUS, near))
-    for dist, bid, rel, closest, when in rows[:TOP_BULLETS]:
-        note = ""
-        if closest < dist - 0.05:
-            note = "、近づいている（約{:.1f}秒後に距離{:.2f}まで）".format(when * settings.FIXED_DT, closest)
-        else:
-            note = "、離れている"
-        lines.append("  - {}：{} 距離{:.2f}{}".format(bid, direction_name(rel[0], rel[1]), dist, note))
+    bullets = _order([_entity(b) for b in record.get("bullets") or []], me)
+    lines.append("敵の弾：全部で{}発（{}）".format(len(bullets), order_note))
+    for bid, pos, move in bullets[:TOP_BULLETS]:
+        lines.append("  - {}：({:.2f}, {:.2f}){}".format(bid, pos[0], pos[1], _velocity_text(move, interval_frames)))
 
     # 敵
-    enemies = [_entity(e) for e in record.get("enemies") or []]
-    erows = sorted(((math.hypot(p[0] - me[0], p[1] - me[1]), eid, (p[0] - me[0], p[1] - me[1]))
-                    for eid, p, _ in enemies), key=lambda r: r[0])
-    lines.append("敵：全部で{}体".format(len(erows)))
-    for dist, eid, rel in erows[:TOP_ENEMIES]:
-        lines.append("  - {}：{} 距離{:.2f}（横のずれ {:+.2f}）".format(eid, direction_name(rel[0], rel[1]), dist, rel[0]))
+    enemies = _order([_entity(e) for e in record.get("enemies") or []], me)
+    lines.append("敵：全部で{}体（{}）".format(len(enemies), order_note))
+    for eid, pos, move in enemies[:TOP_ENEMIES]:
+        lines.append("  - {}：({:.2f}, {:.2f}){}".format(eid, pos[0], pos[1], _velocity_text(move, interval_frames)))
 
     # 前回の選択からの出来事（自分のことだけ）
     hits = sum(1 for e in events or [] if e.get("kind") == "hit" and e.get("who") == "self")

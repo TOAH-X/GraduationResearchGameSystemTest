@@ -3,7 +3,7 @@
 【このファイルの役割】
 間接操作を「選ぶ係」の LLM 版（段階3c）。2b のランダム版（selector.py）と同じ形（select）で差し込める。
 状況の要約（unity/state_summary.py）をプロンプトに入れて LLM に送り、返事の JSON を確かめて、
-選ばれた間接操作の名前を返す。
+選ばれた間接操作の名前を返す。状況は、全員の座標と「1回の選択で進む量」で書く（2026-11-30 に見直し）。
 
 プロンプトの決まり（PLAN.md 段階3c）:
 - LLM は「人間のプレイヤー役」。協力や相方への配慮は書かない
@@ -45,6 +45,7 @@ def build_system_prompt(names, with_reason, interval_frames):
         "- 自機は前方（上）へショットを撃ち続けています。",
         "- 敵の弾に当たると、画面下の外から復活します。",
         "- 座標は右が x のプラス、上が y のプラスです。",
+        "- 「1回で (x, y) 進む」は、今の速さのまま1回の選択のあいだに進む量です。",
         "目的（優先順）：",
         "1. 敵の弾に当たらないように避ける",
         "2. 敵を倒す（ショットは上にしか出ないので、敵の真下あたりに位置取ると倒しやすい）",
@@ -67,6 +68,7 @@ class LLMSelector(CommandSelector):
         self.with_reason = with_reason
         self.max_reask = max_reask
         self.max_tokens = max_tokens or (80 if with_reason else 24)
+        self.interval_frames = interval_frames  # 状況の要約の速度（1回の選択で進む量）の計算にも使う
         self.system_prompt = build_system_prompt(self.names, with_reason, interval_frames)
         self.last = {}  # type: Dict[str, Any]  # 直前の選択の詳しい内容（画面表示と記録用）
         # 集計
@@ -84,7 +86,7 @@ class LLMSelector(CommandSelector):
         # type: (Optional[Dict[str, Any]]) -> Optional[str]
         """状況（context の record と events）から次の操作を選ぶ。選べなければ None（前の操作を続ける）。"""
         context = context or {}
-        summary = summarize(context.get("record"), context.get("events"))
+        summary = summarize(context.get("record"), context.get("events"), self.interval_frames)
         messages = [
             {"role": "system", "content": self.system_prompt},
             {"role": "user", "content": "今の状況：\n" + summary},
