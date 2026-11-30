@@ -13,11 +13,11 @@ Unity から届いた状況の記録（段階3b の形。10フレームに1回�
 - 自分・相方・敵の弾・敵のどれも、画面の座標（絶対座標）と「1回の選択で進む量」(x, y) で書く
   （速度＝届いた移動量を1フレーム分に戻して、1回の選択のフレーム数を掛けたもの。移動量が届いていなければ書かない）
 - 自分には動ける範囲も添える。相方は座標と速度だけ（LLM は人間のプレイヤー役なので、協力の指示はしない）
-- 敵の弾・敵：全部の数と、自分に近い順に数個（自分が見つからないときは届いた順）
+- 敵の弾・敵：全部の数と、自分に近い順に全部（自分が見つからないときは届いた順）。絞らない（2026-11-30）
 - 前回の選択からの出来事（自分の被弾・撃破）
 - Python の判断が入る加工（8方向の言葉、距離、近づいているか、半径○以内の数、横のずれ）は入れない
 
-段階3d の summarize_for_plan は別の書き方（計画が始まる時点の予測、手の単位）のまま。
+段階3d の summarize_for_plan は別の書き方（計画が始まる時点の予測、手の単位）のまま。弾・敵は同じく全部書く。
 
 【どこから使われるか】
 command/llm_selector.py（段階3c）。段階4・5 でも使う予定。
@@ -32,9 +32,6 @@ PLAYER_X_RANGE = (-5.5, 5.5)
 PLAYER_Y_RANGE = (-4.0, 4.0)
 # 「自分の近く」とみなす距離（段階3d の要約だけで使う）
 NEAR_RADIUS = 2.0
-# 近い順に何個まで書くか
-TOP_BULLETS = 5
-TOP_ENEMIES = 3
 
 
 def _pos(arr):
@@ -129,13 +126,13 @@ def summarize(record, events=None, interval_frames=21):
     # 敵の弾
     bullets = _order([_entity(b) for b in record.get("bullets") or []], me)
     lines.append("敵の弾：全部で{}発（{}）".format(len(bullets), order_note))
-    for bid, pos, move in bullets[:TOP_BULLETS]:
+    for bid, pos, move in bullets:
         lines.append("  - {}：({:.2f}, {:.2f}){}".format(bid, pos[0], pos[1], _velocity_text(move, interval_frames)))
 
     # 敵
     enemies = _order([_entity(e) for e in record.get("enemies") or []], me)
     lines.append("敵：全部で{}体（{}）".format(len(enemies), order_note))
-    for eid, pos, move in enemies[:TOP_ENEMIES]:
+    for eid, pos, move in enemies:
         lines.append("  - {}：({:.2f}, {:.2f}){}".format(eid, pos[0], pos[1], _velocity_text(move, interval_frames)))
 
     # 前回の選択からの出来事（自分のことだけ）
@@ -215,7 +212,7 @@ def summarize_for_plan(record, events, start_pos, steps_until_start, step_frames
     rows.sort(key=lambda r: r[0])
     near = sum(1 for r in rows if r[0] <= NEAR_RADIUS)
     lines.append("計画の開始時点の敵の弾（予測）：全部で{}発、開始位置から半径{}以内に{}発".format(len(rows), NEAR_RADIUS, near))
-    for dist, bid, rel, per_step, closest, when in rows[:TOP_BULLETS]:
+    for dist, bid, rel, per_step, closest, when in rows:
         note = "1手で ({:+.2f}, {:+.2f}) 進む".format(per_step[0], per_step[1])
         if closest < dist - 0.05:
             note += "、開始位置へ近づく（{}手目ごろに距離{:.2f}まで）".format(max(1, int(math.ceil(when / float(step_frames)))), closest)
@@ -232,7 +229,7 @@ def summarize_for_plan(record, events, start_pos, steps_until_start, step_frames
         erows.append((math.hypot(rel[0], rel[1]), eid, rel))
     erows.sort(key=lambda r: r[0])
     lines.append("計画の開始時点の敵（予測）：全部で{}体".format(len(erows)))
-    for dist, eid, rel in erows[:TOP_ENEMIES]:
+    for dist, eid, rel in erows:
         lines.append("  - {}：開始位置から{} 距離{:.2f}（横のずれ {:+.2f}）".format(eid, direction_name(rel[0], rel[1]), dist, rel[0]))
 
     hits = sum(1 for e in events or [] if e.get("kind") == "hit" and e.get("who") == "self")
