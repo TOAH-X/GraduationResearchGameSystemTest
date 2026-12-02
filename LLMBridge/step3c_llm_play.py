@@ -50,6 +50,7 @@ from mlagents_envs.exception import UnityException  # noqa: E402
 
 import settings  # noqa: E402
 import step3a_state  # noqa: E402
+from command.llm_layered_selector import LLMLayeredSelector  # noqa: E402
 from command.llm_planner import LLMPlanRunner  # noqa: E402
 from command.llm_selector import LLMSelector  # noqa: E402
 from command.test_commands import command_names, movement_of  # noqa: E402
@@ -325,12 +326,25 @@ def parse_args(argv=None):
                    help="段階3d（実験）：数手まとめるとき、手ごとに理由を書かせる")
     p.add_argument("--overlap", action="store_true",
                    help="段階3d（実験）：LLM が考えているあいだもゲームを進める（次の計画が間に合わなければ止まって待つ）")
+    p.add_argument("--layered", action="store_true",
+                   help="試験（後で消す）：目標・意図制御・行動の3つの係に分けて LLM を順に呼ぶ。呼び出しの上限は自動で3倍")
     p.add_argument("--seed", type=int, default=0, help="モック・疑似エラーの乱数の種")
     p.add_argument("--mock-delay", type=float, default=0.0, help="モックの返事をわざと遅らせる秒数（考えながら進める動きの確認用）")
     p.add_argument("--wait-sec", type=int, default=120, help="Unity からの接続や応答を待つ上限（秒）。既定120")
     p.add_argument("--behavior", default="Player", help="操作する behavior 名。既定 Player")
     p.add_argument("--env-file", default=os.path.join(HERE, ".env"), help="読み込む .env のパス")
     return p.parse_args(argv)
+
+
+def layered_mock_replies(rng, names, thinks=500):
+    """--layered のモック用の返事を、目標・意図の一覧・操作の順に1回の思考ぶんずつ並べて作る（試験用）。"""
+    replies = []
+    for k in range(thinks):
+        replies.append(json.dumps({"reason": "モックの理由", "goal": "モックの目標{}".format(k // 3)}, ensure_ascii=False))
+        replies.append(json.dumps({"intents": ["モックの意図{}".format(k // 2 + i) for i in range(rng.randint(0, 4))]},
+                                  ensure_ascii=False))
+        replies.append(json.dumps({"command": rng.choice(names), "reason": "モックの返事"}, ensure_ascii=False))
+    return replies
 
 
 def make_client(args, budget, llm_logger):
@@ -351,6 +365,9 @@ def make_client(args, budget, llm_logger):
             api_key="sk-simulated-not-a-real-key", model=model, budget=budget, logger=llm_logger,
             transport=transport, sleep=lambda s: None, mode="simulate:" + args.simulate)
     rng = random.Random(args.seed)
+    if args.layered:
+        return "mock", MockClient(budget=budget, logger=llm_logger, replies=layered_mock_replies(rng, names),
+                                  delay_s=args.mock_delay)
     replies = [json.dumps(reply_obj([rng.choice(names) for _ in range(args.plan_steps)], "モックの返事"), ensure_ascii=False)
                for _ in range(500)]
     return "mock", MockClient(budget=budget, logger=llm_logger, replies=replies, delay_s=args.mock_delay)
@@ -370,6 +387,11 @@ def main(argv=None):
         sys.stderr.write("{} 設定エラー: {}\n".format(TAG, e))
         return EXIT_CONFIG
 
+    if args.layered and (args.plan_steps > 1 or args.overlap or args.simulate or args.no_reason):
+        sys.stderr.write("{} 設定エラー: --layered は --plan-steps・--overlap・--simulate・--no-reason と一緒には使えません\n".format(TAG))
+        return EXIT_CONFIG
+    if args.layered:
+        args.max_calls *= 3  # 1回の思考で3回呼ぶため
     budget = CallBudget(args.max_calls)
     llm_logger = JsonlLogger(os.path.join(HERE, "logs"), stage="step3c")
     try:
@@ -378,7 +400,10 @@ def main(argv=None):
         sys.stderr.write("{} 設定エラー: {}\n".format(TAG, mask_secrets(e.message)))
         return EXIT_CONFIG
     plan_mode = args.plan_steps > 1 or args.overlap
-    if plan_mode:
+    if args.layered:
+        # 試験（後で消す）：目標 → 意図制御 → 行動の3つの係
+        selector = LLMLayeredSelector(client, command_names(), interval_frames=plan["interval"])
+    elif plan_mode:
         # 段階3d（実験）：数手まとめて考えさせる。1手の長さ＝切り替えの間隔
         selector = LLMPlanRunner(client, command_names(), steps=args.plan_steps, step_frames=plan["interval"],
                                  overlap=args.overlap, with_reason=not args.no_reason, step_reasons=args.step_reasons)
@@ -397,6 +422,8 @@ def main(argv=None):
     print("{} 長さ={} {}={}フレーム（{:.2f}秒）".format(
         TAG, settings.describe(plan["total"]), "1手" if plan_mode else "LLM に選ばせる間隔",
         plan["interval"], settings.frames_to_sec(plan["interval"])), flush=True)
+    if args.layered:
+        print("{} 目標 → 意図制御 → 行動の3つの係に分けて呼ぶ（試験）。意図は最大10個".format(TAG), flush=True)
     if plan_mode:
         print("{} 1回の思考で{}手 考えながら進める={} 手ごとの理由={}（段階3d・実験）".format(
             TAG, args.plan_steps, "あり" if args.overlap else "なし", "あり" if args.step_reasons else "なし"), flush=True)
@@ -406,6 +433,22 @@ def main(argv=None):
     def show_switch(frame, command, sel):
         """切り替えのたびに、LLM が選んだ操作・理由・待ち時間を1行で表示する（数手まとめるときは、計画の始まりだけ）。"""
         last = sel.last or {}
+        if args.layered:
+            # 目標と意図の数、3つの係の待ち時間を1行、操作と理由をもう1行
+            # （思考ごとの中身は、step3a_state の command_switch の記録の detail に全部残る）
+            role = last.get("role") or {}
+            print("{} frame={}（{:.2f}秒） 目標: {} ／ 意図{}個（+{} −{}） {}秒".format(
+                TAG, frame, settings.frames_to_sec(frame), mask_secrets(last.get("goal") or "-"),
+                len(last.get("intents") or []), len(last.get("added") or []), len(last.get("removed") or []),
+                "+".join("{:.1f}".format(role[r]["latency_s"]) if r in role else "-" for r in ("goal", "intent", "action"))),
+                flush=True)
+            if last.get("command"):
+                note = "{}（{}）".format(command, last.get("reason") or "-")
+            else:
+                note = "{} を続ける（{}）".format(command, last.get("error") or "選べず")
+            err = "" if last.get("command") is None or not last.get("error") else " ※{}".format(last.get("error"))
+            print("{}     LLM: {}{}".format(TAG, mask_secrets(note), err), flush=True)
+            return
         if plan_mode:
             if last.get("new_plan"):
                 print("{} frame={}（{:.2f}秒） 計画: {}（{}） 考えた時間{:.2f}秒 止まって待った{:.2f}秒".format(
